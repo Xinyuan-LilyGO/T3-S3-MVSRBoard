@@ -20,6 +20,7 @@
 // #define T3_S3_SX1280
 // #define T3_S3_SX1280PA
 #define T3_S3_LR1121
+// #define T3_S3_LR1121PA
 
 #ifdef T3_S3_SX1262
 #define LORA_DIO1 33
@@ -39,7 +40,7 @@
 #define LORA_TX 10
 #define LORA_RX 21
 
-#elif defined(T3_S3_LR1121)
+#elif defined(T3_S3_LR1121) || defined(T3_S3_LR1121PA)
 #define LORA_DIO9 36
 #define LORA_BUSY 34
 

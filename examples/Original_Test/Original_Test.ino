@@ -20,30 +20,46 @@
 
 #ifdef T3_S3_SX1262
 #define SOFTWARE_NAME "Original_Test_SX1262"
+#define RADIO_CHIP_NAME "SX1262"
 // #define LORA_FREQUENCY 868.0
 #define LORA_FREQUENCY 915.0
 #elif defined T3_S3_SX1276
 #define SOFTWARE_NAME "Original_Test_SX1276"
+#define RADIO_CHIP_NAME "SX1276"
 // #define LORA_FREQUENCY 868.0
 #define LORA_FREQUENCY 915.0
 #elif defined T3_S3_SX1278
 #define SOFTWARE_NAME "Original_Test_SX1278"
+#define RADIO_CHIP_NAME "SX1278"
 #define LORA_FREQUENCY 434.0
 #elif defined T3_S3_SX1280
 #define SOFTWARE_NAME "Original_Test_SX1280"
+#define RADIO_CHIP_NAME "SX1280"
 #define LORA_FREQUENCY 2400.0
 #elif defined T3_S3_SX1280PA
 #define SOFTWARE_NAME "Original_Test_SX1280PA"
+#define RADIO_CHIP_NAME "SX1280PA"
 #define LORA_FREQUENCY 2400.0
 #elif defined T3_S3_LR1121
 #define SOFTWARE_NAME "Original_Test_LR1121"
+#define RADIO_CHIP_NAME "LR1121"
+// 2.4GHz band (2400~2500MHz, BW: 203.125 / 406.25 / 812.5 kHz, Max Power: 13 dBm)
+// Sub-GHz band (840~945MHz, BW: 62.5 / 125.0 / 250.0 / 500.0 kHz, Max Power: 22 dBm)
 // #define LORA_FREQUENCY 870.0
-// #define LORA_OUTPUT_POWER 22
-#define LORA_FREQUENCY 2200.0
-#define LORA_OUTPUT_POWER 13
+#define LORA_FREQUENCY 2450.0
+constexpr float LORA_BANDWIDTH = (LORA_FREQUENCY >= 2400.0f) ? 812.5f : 500.0f;
+constexpr int8_t LORA_OUTPUT_POWER = (LORA_FREQUENCY >= 2400.0f) ? 13 : 22;
+#elif defined T3_S3_LR1121PA
+#define SOFTWARE_NAME "Original_Test_LR1121PA"
+#define RADIO_CHIP_NAME "LR1121PA"
+// PA Version: 2.4GHz TX power MUST NOT exceed 0 dBm to avoid damaging the PA!
+// #define LORA_FREQUENCY 870.0
+#define LORA_FREQUENCY 2450.0
+constexpr float LORA_BANDWIDTH = (LORA_FREQUENCY >= 2400.0f) ? 812.5f : 500.0f;
+constexpr int8_t LORA_OUTPUT_POWER = (LORA_FREQUENCY >= 2400.0f) ? 0 : 22;
 #endif
 
-#define SOFTWARE_LASTEDITTIME "202505081456"
+#define SOFTWARE_LASTEDITTIME "202612181615"
 
 #if defined T3_S3_MVSRBoard_V1_0
 #define BOARD_VERSION "V1.0"
@@ -126,6 +142,21 @@ bool Radio_Initialization_Flag = false;
 
 bool PCF85063_Initialization_Flag = false;
 
+bool SPI_Initialized = false;
+bool SPI_2_Initialized = false;
+bool IIS_Initialized = false;
+bool MAX98357A_Initialized = false;
+
+uint32_t Radio_TX_Count = 0;
+uint32_t Radio_TX_Err_Count = 0;
+uint32_t Radio_RX_Count = 0;
+uint32_t Radio_RX_Err_Count = 0;
+size_t Walkie_Stats_CycleTime = 0;
+
+SemaphoreHandle_t Stream_Mutex = NULL;
+#define MAX_LORA_STREAM_BYTES 4800
+#define MAX_IIS_WRITE_SAMPLES 3200
+
 uint8_t Send_Package[LORA_TRANSMISSION_HEAD_SIZE + LORA_TRANSMISSION_DATA_SIZE] = {
     'M',
     'A',
@@ -185,7 +216,7 @@ SX1276 radio = new Module(LORA_CS, LORA_DIO0, LORA_RST, LORA_DIO1, SPI);
 SX1278 radio = new Module(LORA_CS, LORA_DIO0, LORA_RST, LORA_DIO1, SPI);
 #elif defined(T3_S3_SX1280) || defined(T3_S3_SX1280PA)
 SX1280 radio = new Module(LORA_CS, LORA_DIO1, LORA_RST, LORA_BUSY, SPI);
-#elif defined T3_S3_LR1121
+#elif defined(T3_S3_LR1121) || defined(T3_S3_LR1121PA)
 LR1121 radio = new Module(LORA_CS, LORA_DIO9, LORA_RST, LORA_BUSY, SPI);
 #endif
 
@@ -482,8 +513,12 @@ void SD_Music_Test(void)
     display.print("Trying to play SD music...");
     display.display();
 
-    SPI_2.setFrequency(16000000);
-    SPI_2.begin(SD_SCLK, SD_MISO, SD_MOSI);
+    if (!SPI_2_Initialized)
+    {
+        SPI_2.setFrequency(16000000);
+        SPI_2.begin(SD_SCLK, SD_MISO, SD_MOSI);
+        SPI_2_Initialized = true;
+    }
 
     if (SD.begin(SD_CS, SPI_2) == true)
     {
@@ -689,45 +724,56 @@ void GFX_Print_Vibration_Info(bool mode)
 
 void SX12xx_Walkie_Talkie_Loop()
 {
-    if (Lora_Send_Data_Stream.size() >= LORA_TRANSMISSION_DATA_SIZE) // 流读取判断
+    if (Lora_Transmission_Mode == 1)
     {
-        // 存储数据
-        memcpy(&Send_Package[LORA_TRANSMISSION_HEAD_SIZE], Lora_Send_Data_Stream.data(),
-               LORA_TRANSMISSION_DATA_SIZE);
+        bool has_packet = false;
+        if (xSemaphoreTake(Stream_Mutex, portMAX_DELAY) == pdTRUE)
+        {
+            if (Lora_Send_Data_Stream.size() >= LORA_TRANSMISSION_DATA_SIZE)
+            {
+                memcpy(&Send_Package[LORA_TRANSMISSION_HEAD_SIZE], Lora_Send_Data_Stream.data(),
+                       LORA_TRANSMISSION_DATA_SIZE);
+                Lora_Send_Data_Stream.erase(Lora_Send_Data_Stream.begin(),
+                                            Lora_Send_Data_Stream.begin() + LORA_TRANSMISSION_DATA_SIZE);
+                has_packet = true;
+            }
+            xSemaphoreGive(Stream_Mutex);
+        }
 
-        // 删除已经存储的数据
-        Lora_Send_Data_Stream.erase(Lora_Send_Data_Stream.begin(),
-                                    Lora_Send_Data_Stream.begin() + LORA_TRANSMISSION_DATA_SIZE);
-
-        Serial.println("[SX12xx] Sending another packet ... ");
-
-        radio.transmit(Send_Package,
-                       LORA_TRANSMISSION_HEAD_SIZE + LORA_TRANSMISSION_DATA_SIZE);
+        if (has_packet)
+        {
+            uint32_t tx_start = millis();
+            int tx_state = radio.transmit(Send_Package,
+                                          LORA_TRANSMISSION_HEAD_SIZE + LORA_TRANSMISSION_DATA_SIZE);
+            Radio_Operation_Flag = false; // Clear TX-done IRQ flag
+            if (tx_state == RADIOLIB_ERR_NONE)
+            {
+                Radio_TX_Count++;
+                Serial.printf("[%s][TX] Packet #%lu OK (%lu ms)\n",
+                              RADIO_CHIP_NAME, (unsigned long)Radio_TX_Count, (unsigned long)(millis() - tx_start));
+            }
+            else
+            {
+                Radio_TX_Err_Count++;
+                Serial.printf("[%s][TX] Transmit FAILED, code: %d (err_cnt=%lu)\n",
+                              RADIO_CHIP_NAME, tx_state, (unsigned long)Radio_TX_Err_Count);
+            }
+        }
     }
-
-    // check if the previous operation finished
-    if (Radio_Operation_Flag)
+    else if (Radio_Operation_Flag)
     {
         Radio_Operation_Flag = false;
 
-        if (radio.readData(Receive_Package,
-                           LORA_TRANSMISSION_HEAD_SIZE + LORA_TRANSMISSION_DATA_SIZE) == RADIOLIB_ERR_NONE)
+        size_t pkt_len = radio.getPacketLength();
+        int rx_state = radio.readData(Receive_Package,
+                                      LORA_TRANSMISSION_HEAD_SIZE + LORA_TRANSMISSION_DATA_SIZE);
+        if (rx_state == RADIOLIB_ERR_NONE)
         {
             if ((Receive_Package[0] == 'M') &&
                 (Receive_Package[1] == 'A') &&
                 (Receive_Package[2] == 'C') &&
                 (Receive_Package[3] == ':'))
             {
-                // uint64_t temp_mac =
-                //     ((uint64_t)Receive_Package[4] << 56) |
-                //     ((uint64_t)Receive_Package[5] << 48) |
-                //     ((uint64_t)Receive_Package[6] << 40) |
-                //     ((uint64_t)Receive_Package[7] << 32) |
-                //     ((uint64_t)Receive_Package[8] << 24) |
-                //     ((uint64_t)Receive_Package[9] << 16) |
-                //     ((uint64_t)Receive_Package[10] << 8) |
-                //     (uint64_t)Receive_Package[11];
-
                 uint64_t temp_mac = 0;
                 for (size_t i = 0; i < 8; ++i)
                 {
@@ -736,56 +782,79 @@ void SX12xx_Walkie_Talkie_Loop()
 
                 if (temp_mac != Local_MAC)
                 {
-                    // packet was successfully received
-                    Serial.println("[SX12xx] Received packet!");
-
-                    // print data of the packet
-                    // for (int i = 0; i < LORA_TRANSMISSION_HEAD_SIZE; i++)
-                    // {
-                    //     Serial.printf("Receive_Package[%d]: %#X\n", i, Receive_Package[i]);
-                    // }
-
-                    // for (int i = 0; i < LORA_TRANSMISSION_HEAD_SIZE; i++)
-                    // {
-                    //     Serial.printf("Send_Package[%d]: %#X\n", i, Send_Package[i]);
-                    // }
-
-                    // print RSSI (Received Signal Strength Indicator)
-                    Serial.print("[SX12xx] RSSI:\t\t");
-                    Serial.print(radio.getRSSI());
-                    Serial.println(" dBm");
+                    Radio_RX_Count++;
                     Lora_Receive_RSSI_Value = radio.getRSSI();
-
-                    // print SNR (Signal-to-Noise Ratio)
-                    Serial.print("[SX12xx] SNR:\t\t");
-                    Serial.print(radio.getSNR());
-                    Serial.println(" dB");
                     Lora_Receive_SNR_Value = radio.getSNR();
-
                     Lora_Receive_MAC = temp_mac;
 
-                    radio.startReceive();
+                    Serial.printf("[%s][RX] Packet #%lu from 0x%012llX | RSSI=%.1f dBm | SNR=%.1f dB | len=%u\n",
+                                  RADIO_CHIP_NAME, (unsigned long)Radio_RX_Count, temp_mac,
+                                  Lora_Receive_RSSI_Value, Lora_Receive_SNR_Value, (unsigned)pkt_len);
 
                     CycleTime_2 = millis() + 10000; // 看门狗
                     Lora_Info_Refresh_Flag = true;
+
+                    if (xSemaphoreTake(Stream_Mutex, portMAX_DELAY) == pdTRUE)
+                    {
+                        if (Lora_Receive_Data_Stream.size() + LORA_TRANSMISSION_DATA_SIZE <= MAX_LORA_STREAM_BYTES)
+                        {
+                            const auto current_buf_size = Lora_Receive_Data_Stream.size();
+                            Lora_Receive_Data_Stream.resize(current_buf_size + LORA_TRANSMISSION_DATA_SIZE);
+                            memcpy(Lora_Receive_Data_Stream.data() + current_buf_size,
+                                   &Receive_Package[LORA_TRANSMISSION_HEAD_SIZE], LORA_TRANSMISSION_DATA_SIZE);
+                        }
+                        else
+                        {
+                            Serial.printf("[%s][RX] Warning: Lora_Receive_Data_Stream full, dropping packet\n", RADIO_CHIP_NAME);
+                        }
+                        xSemaphoreGive(Stream_Mutex);
+                    }
                 }
-
-                // 写入Lora流中
-                const auto current_buf_size = Lora_Receive_Data_Stream.size();
-
-                // 调整容量
-                Lora_Receive_Data_Stream.resize(current_buf_size + LORA_TRANSMISSION_DATA_SIZE);
-
-                // 存储数据
-                memcpy(Lora_Receive_Data_Stream.data() + current_buf_size,
-                       &Receive_Package[LORA_TRANSMISSION_HEAD_SIZE], LORA_TRANSMISSION_DATA_SIZE);
+                else
+                {
+                    Serial.printf("[%s][RX] Ignored self MAC packet (0x%012llX)\n", RADIO_CHIP_NAME, temp_mac);
+                }
+            }
+            else
+            {
+                Radio_RX_Err_Count++;
+                Serial.printf("[%s][RX] Invalid header: %02X %02X %02X %02X (len=%u)\n",
+                              RADIO_CHIP_NAME, Receive_Package[0], Receive_Package[1], Receive_Package[2], Receive_Package[3],
+                              (unsigned)pkt_len);
             }
         }
+        else if (rx_state != RADIOLIB_ERR_RX_TIMEOUT)
+        {
+            Radio_RX_Err_Count++;
+            Serial.printf("[%s][RX] readData FAILED, code: %d (len=%u, err_cnt=%lu)\n",
+                          RADIO_CHIP_NAME, rx_state, (unsigned)pkt_len, (unsigned long)Radio_RX_Err_Count);
+        }
+
+        int restart_rx = radio.startReceive();
+        if (restart_rx != RADIOLIB_ERR_NONE)
+        {
+            Serial.printf("[%s][RX] startReceive FAILED, code: %d\n", RADIO_CHIP_NAME, restart_rx);
+        }
     }
-    // Serial.printf("IIS_Read_Data_Stream Size: %d\n", IIS_Read_Data_Stream.size());
-    // Serial.printf("IIS_Write_Data_Stream Size: %d\n", IIS_Write_Data_Stream.size());
-    // Serial.printf("Lora_Send_Data_Stream Size: %d\n", Lora_Send_Data_Stream.size());
-    // Serial.printf("Lora_Receive_Data_Stream Size: %d\n", Lora_Receive_Data_Stream.size());
+
+    if (millis() > Walkie_Stats_CycleTime)
+    {
+        size_t q_send = 0, q_rx = 0, q_spk = 0;
+        if (xSemaphoreTake(Stream_Mutex, pdMS_TO_TICKS(10)) == pdTRUE)
+        {
+            q_send = Lora_Send_Data_Stream.size();
+            q_rx = Lora_Receive_Data_Stream.size();
+            q_spk = IIS_Write_Data_Stream.size();
+            xSemaphoreGive(Stream_Mutex);
+        }
+        Serial.printf("[WalkieTalkie] Mode=%s | TX=%lu(err=%lu) | RX=%lu(err=%lu) | Q_send=%u Q_rx=%u Q_spk=%u\n",
+                      Lora_Transmission_Mode ? "TX" : "RX",
+                      (unsigned long)Radio_TX_Count, (unsigned long)Radio_TX_Err_Count,
+                      (unsigned long)Radio_RX_Count, (unsigned long)Radio_RX_Err_Count,
+                      (unsigned)q_send, (unsigned)q_rx, (unsigned)q_spk);
+        Walkie_Stats_CycleTime = millis() + 5000;
+    }
+
     delay(2); // xTask time
 }
 
@@ -906,8 +975,8 @@ void Original_Test_1()
 
 void Original_Test_2()
 {
-    ledcAttachPin(VIBRATINO_MOTOR_PWM, 2);
     ledcSetup(2, 12000, 8);
+    ledcAttachPin(VIBRATINO_MOTOR_PWM, 2);
     ledcWrite(2, 0);
     GFX_Print_Vibration_Info(false);
 
@@ -920,7 +989,11 @@ void Original_Test_3()
     pinMode(MSM261_EN, OUTPUT);
     digitalWrite(MSM261_EN, HIGH);
 
-    IIS->end();
+    if (IIS_Initialized)
+    {
+        IIS->end();
+        IIS_Initialized = false;
+    }
 
     if (IIS->begin(i2s_mode_t::I2S_MODE_MASTER, ad_iis_data_mode_t::AD_IIS_DATA_IN, i2s_channel_fmt_t::I2S_CHANNEL_FMT_ONLY_RIGHT,
                    IIS_DATA_BIT, IIS_SAMPLE_RATE) == false)
@@ -930,6 +1003,7 @@ void Original_Test_3()
     }
     else
     {
+        IIS_Initialized = true;
         Serial.println("MSM261 initialization successfully");
     }
 
@@ -937,7 +1011,11 @@ void Original_Test_3()
     pinMode(MP34DT05TR_EN, OUTPUT);
     digitalWrite(MP34DT05TR_EN, LOW);
 
-    IIS->end();
+    if (IIS_Initialized)
+    {
+        IIS->end();
+        IIS_Initialized = false;
+    }
 
     if (IIS->begin(i2s_mode_t::I2S_MODE_PDM, ad_iis_data_mode_t::AD_IIS_DATA_IN, i2s_channel_fmt_t::I2S_CHANNEL_FMT_ONLY_RIGHT,
                    IIS_DATA_BIT, IIS_SAMPLE_RATE) == false)
@@ -947,6 +1025,7 @@ void Original_Test_3()
     }
     else
     {
+        IIS_Initialized = true;
         Serial.println("MP34DT05TR initialization successfully");
     }
 
@@ -984,66 +1063,27 @@ void Original_Test_4()
     }
 }
 
-void Original_Test_5()
+int Radio_Configure()
 {
-#if defined T3_S3_MVSRBoard_V1_0
-    pinMode(MSM261_EN, OUTPUT);
-    digitalWrite(MSM261_EN, HIGH);
+    int state = RADIOLIB_ERR_NONE;
 
-    IIS->end();
+    Serial.printf("[%s] Init %s | Freq=%.2f MHz | LocalMAC=0x%012llX\n",
+                  RADIO_CHIP_NAME, SOFTWARE_NAME, (double)LORA_FREQUENCY, Local_MAC);
 
-    if (IIS->begin(i2s_mode_t::I2S_MODE_MASTER, ad_iis_data_mode_t::AD_IIS_DATA_IN, i2s_channel_fmt_t::I2S_CHANNEL_FMT_ONLY_RIGHT,
-                   IIS_DATA_BIT, IIS_SAMPLE_RATE) == false)
-    {
-        Serial.println("MSM261 initialization fail");
-        delay(2000);
-    }
-    else
-    {
-        Serial.println("MSM261 initialization successfully");
-    }
-
-#elif defined T3_S3_MVSRBoard_V1_1
-    pinMode(MP34DT05TR_EN, OUTPUT);
-    digitalWrite(MP34DT05TR_EN, LOW);
-
-    IIS->end();
-
-    if (IIS->begin(i2s_mode_t::I2S_MODE_PDM, ad_iis_data_mode_t::AD_IIS_DATA_IN, i2s_channel_fmt_t::I2S_CHANNEL_FMT_ONLY_RIGHT,
-                   IIS_DATA_BIT, IIS_SAMPLE_RATE) == false)
-    {
-        Serial.println("MP34DT05TR initialization fail");
-        delay(2000);
-    }
-    else
-    {
-        Serial.println("MP34DT05TR initialization successfully");
-    }
-
+#if defined(T3_S3_LR1121) || defined(T3_S3_LR1121PA)
+    Serial.printf("[%s] params: BW=%.3f kHz, Power=%d dBm, SF=9, CR=7, TCXO=3.0V\n",
+                  RADIO_CHIP_NAME, (double)LORA_BANDWIDTH, (int)LORA_OUTPUT_POWER);
+    state = radio.begin(LORA_FREQUENCY, LORA_BANDWIDTH, 9, 7,
+                        RADIOLIB_LR11X0_LORA_SYNC_WORD_PRIVATE, LORA_OUTPUT_POWER, 8, 3.0);
 #else
-#error "Unknown macro definition. Please select the correct macro definition."
+    state = radio.begin();
 #endif
 
-    pinMode(MAX98357A_SD_MODE, OUTPUT);
-    digitalWrite(MAX98357A_SD_MODE, HIGH);
-
-    MAX98357A->end();
-    if (MAX98357A->begin(i2s_mode_t::I2S_MODE_MASTER, ad_iis_data_mode_t::AD_IIS_DATA_OUT, i2s_channel_fmt_t::I2S_CHANNEL_FMT_ONLY_RIGHT,
-                         IIS_DATA_BIT, IIS_SAMPLE_RATE) == false)
+    if (state != RADIOLIB_ERR_NONE)
     {
-        Serial.println("MAX98357A initialization fail");
-        delay(2000);
+        Serial.printf("[%s][ERR] radio.begin() failed, code: %d\n", RADIO_CHIP_NAME, state);
+        return state;
     }
-    else
-    {
-        Serial.println("MAX98357A initialization successfully");
-    }
-
-    SPI.setFrequency(16000000);
-    SPI.begin(LORA_SCLK, LORA_MISO, LORA_MOSI);
-    int state = -1;
-
-    state = radio.begin();
 
 #if defined(LORA_RX) && defined(LORA_TX)
     // The SX1280 version needs to set RX, TX antenna switching pins
@@ -1051,9 +1091,6 @@ void Original_Test_5()
 #endif
 
 #if defined(T3_S3_LR1121)
-    // LR1121
-    // set RF switch configuration for Wio WM1110
-    // Wio WM1110 uses DIO5 and DIO6 for RF switching
     static const uint32_t rfswitch_dio_pins[] = {
         RADIOLIB_LR11X0_DIO5, RADIOLIB_LR11X0_DIO6,
         RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC};
@@ -1070,58 +1107,200 @@ void Original_Test_5()
         END_OF_MODE_TABLE,
     };
     radio.setRfSwitchTable(rfswitch_dio_pins, rfswitch_table);
+    state = radio.setTCXO(3.0);
+    if (state != RADIOLIB_ERR_NONE)
+    {
+        Serial.printf("[%s][ERR] setTCXO(3.0) failed, code: %d\n", RADIO_CHIP_NAME, state);
+        return state;
+    }
+#elif defined(T3_S3_LR1121PA)
+    static const uint32_t pa_version_rf_switch_dio_pins[] = {
+        RADIOLIB_LR11X0_DIO5, RADIOLIB_LR11X0_DIO6,
+        RADIOLIB_LR11X0_DIO7, RADIOLIB_LR11X0_DIO8, RADIOLIB_NC};
 
-    // LR1121 TCXO Voltage 2.85~3.15V
-    radio.setTCXO(3.0);
+    static const Module::RfSwitchMode_t high_freq_switch_table[] = {
+        // mode                  DIO5  DIO6  DIO7  DIO8
+        {LR11x0::MODE_STBY, {LOW, LOW, LOW, LOW}},
+        {LR11x0::MODE_TX, {LOW, LOW, LOW, HIGH}},
+        {LR11x0::MODE_RX, {LOW, LOW, HIGH, LOW}},
+        {LR11x0::MODE_TX_HP, {LOW, LOW, HIGH, LOW}},
+        {LR11x0::MODE_TX_HF, {LOW, LOW, HIGH, LOW}},
+        {LR11x0::MODE_GNSS, {LOW, LOW, LOW, HIGH}},
+        {LR11x0::MODE_WIFI, {LOW, LOW, LOW, HIGH}},
+        END_OF_MODE_TABLE,
+    };
 
+    static const Module::RfSwitchMode_t low_freq_switch_table[] = {
+        // mode                  DIO5  DIO6  DIO7  DIO8
+        {LR11x0::MODE_STBY, {LOW, LOW, LOW, LOW}},
+        {LR11x0::MODE_TX, {LOW, HIGH, LOW, LOW}},
+        {LR11x0::MODE_RX, {HIGH, LOW, LOW, LOW}},
+        {LR11x0::MODE_TX_HP, {LOW, HIGH, LOW, LOW}},
+        {LR11x0::MODE_TX_HF, {LOW, LOW, LOW, LOW}},
+        {LR11x0::MODE_GNSS, {LOW, LOW, LOW, LOW}},
+        {LR11x0::MODE_WIFI, {LOW, LOW, LOW, LOW}},
+        END_OF_MODE_TABLE,
+    };
+
+    if (LORA_FREQUENCY < 2400.0)
+    {
+        Serial.println("[LR1121PA] Using low frequency RF switch table");
+        radio.setRfSwitchTable(pa_version_rf_switch_dio_pins, low_freq_switch_table);
+    }
+    else
+    {
+        Serial.println("[LR1121PA] Using high frequency RF switch table");
+        radio.setRfSwitchTable(pa_version_rf_switch_dio_pins, high_freq_switch_table);
+    }
+    state = radio.setTCXO(3.0);
+    if (state != RADIOLIB_ERR_NONE)
+    {
+        Serial.printf("[%s][ERR] setTCXO(3.0) failed, code: %d\n", RADIO_CHIP_NAME, state);
+        return state;
+    }
 #endif
+
+#define CHECK_RADIO_STEP(fn_call, step_name)                                                   \
+    do                                                                                         \
+    {                                                                                          \
+        state = (fn_call);                                                                     \
+        if (state != RADIOLIB_ERR_NONE)                                                        \
+        {                                                                                      \
+            Serial.printf("[%s][ERR] %s failed, code: %d\n", RADIO_CHIP_NAME, step_name, state); \
+            return state;                                                                      \
+        }                                                                                      \
+    } while (0)
+
+#ifdef T3_S3_SX1262
+    CHECK_RADIO_STEP(radio.setFrequency(LORA_FREQUENCY), "setFrequency");
+    CHECK_RADIO_STEP(radio.setBandwidth(500.0), "setBandwidth");
+    CHECK_RADIO_STEP(radio.setCurrentLimit(140), "setCurrentLimit");
+    CHECK_RADIO_STEP(radio.setOutputPower(22), "setOutputPower");
+#elif defined T3_S3_SX1276
+    CHECK_RADIO_STEP(radio.setFrequency(LORA_FREQUENCY), "setFrequency");
+    CHECK_RADIO_STEP(radio.setBandwidth(500.0), "setBandwidth");
+    CHECK_RADIO_STEP(radio.setCurrentLimit(240), "setCurrentLimit");
+    CHECK_RADIO_STEP(radio.setOutputPower(17), "setOutputPower");
+#elif defined T3_S3_SX1278
+    CHECK_RADIO_STEP(radio.setFrequency(LORA_FREQUENCY), "setFrequency");
+    CHECK_RADIO_STEP(radio.setBandwidth(500.0), "setBandwidth");
+    CHECK_RADIO_STEP(radio.setCurrentLimit(240), "setCurrentLimit");
+    CHECK_RADIO_STEP(radio.setOutputPower(17), "setOutputPower");
+#elif defined T3_S3_SX1280
+    CHECK_RADIO_STEP(radio.setFrequency(LORA_FREQUENCY), "setFrequency");
+    CHECK_RADIO_STEP(radio.setBandwidth(1625.0), "setBandwidth");
+    CHECK_RADIO_STEP(radio.setOutputPower(13), "setOutputPower");
+#elif defined T3_S3_SX1280PA
+    CHECK_RADIO_STEP(radio.setFrequency(LORA_FREQUENCY), "setFrequency");
+    CHECK_RADIO_STEP(radio.setBandwidth(1625.0), "setBandwidth");
+    CHECK_RADIO_STEP(radio.setOutputPower(3), "setOutputPower");
+#elif defined(T3_S3_LR1121) || defined(T3_S3_LR1121PA)
+    CHECK_RADIO_STEP(radio.setFrequency(LORA_FREQUENCY), "setFrequency");
+    CHECK_RADIO_STEP(radio.setBandwidth(LORA_BANDWIDTH, LORA_FREQUENCY > 1000.0f), "setBandwidth");
+    CHECK_RADIO_STEP(radio.setOutputPower(LORA_OUTPUT_POWER), "setOutputPower");
+#endif
+
+    CHECK_RADIO_STEP(radio.setSpreadingFactor(9), "setSpreadingFactor");
+    CHECK_RADIO_STEP(radio.setCodingRate(7), "setCodingRate");
+#if defined(T3_S3_LR1121) || defined(T3_S3_LR1121PA)
+    CHECK_RADIO_STEP(radio.setSyncWord(RADIOLIB_LR11X0_LORA_SYNC_WORD_PRIVATE), "setSyncWord");
+#else
+    CHECK_RADIO_STEP(radio.setSyncWord(RADIOLIB_SX126X_SYNC_WORD_PRIVATE), "setSyncWord");
+#endif
+    CHECK_RADIO_STEP(radio.setCRC(false), "setCRC");
+
+#undef CHECK_RADIO_STEP
+
+    return RADIOLIB_ERR_NONE;
+}
+
+void Original_Test_5()
+{
+#if defined T3_S3_MVSRBoard_V1_0
+    pinMode(MSM261_EN, OUTPUT);
+    digitalWrite(MSM261_EN, HIGH);
+
+    if (IIS_Initialized)
+    {
+        IIS->end();
+        IIS_Initialized = false;
+    }
+
+    if (IIS->begin(i2s_mode_t::I2S_MODE_MASTER, ad_iis_data_mode_t::AD_IIS_DATA_IN, i2s_channel_fmt_t::I2S_CHANNEL_FMT_ONLY_RIGHT,
+                   IIS_DATA_BIT, IIS_SAMPLE_RATE) == false)
+    {
+        Serial.println("MSM261 initialization fail");
+        delay(2000);
+    }
+    else
+    {
+        IIS_Initialized = true;
+        Serial.println("MSM261 initialization successfully");
+    }
+
+#elif defined T3_S3_MVSRBoard_V1_1
+    pinMode(MP34DT05TR_EN, OUTPUT);
+    digitalWrite(MP34DT05TR_EN, LOW);
+
+    if (IIS_Initialized)
+    {
+        IIS->end();
+        IIS_Initialized = false;
+    }
+
+    if (IIS->begin(i2s_mode_t::I2S_MODE_PDM, ad_iis_data_mode_t::AD_IIS_DATA_IN, i2s_channel_fmt_t::I2S_CHANNEL_FMT_ONLY_RIGHT,
+                   IIS_DATA_BIT, IIS_SAMPLE_RATE) == false)
+    {
+        Serial.println("MP34DT05TR initialization fail");
+        delay(2000);
+    }
+    else
+    {
+        IIS_Initialized = true;
+        Serial.println("MP34DT05TR initialization successfully");
+    }
+
+#else
+#error "Unknown macro definition. Please select the correct macro definition."
+#endif
+
+    pinMode(MAX98357A_SD_MODE, OUTPUT);
+    digitalWrite(MAX98357A_SD_MODE, HIGH);
+
+    if (MAX98357A_Initialized)
+    {
+        MAX98357A->end();
+        MAX98357A_Initialized = false;
+    }
+    if (MAX98357A->begin(i2s_mode_t::I2S_MODE_MASTER, ad_iis_data_mode_t::AD_IIS_DATA_OUT, i2s_channel_fmt_t::I2S_CHANNEL_FMT_ONLY_RIGHT,
+                         IIS_DATA_BIT, IIS_SAMPLE_RATE) == false)
+    {
+        Serial.println("MAX98357A initialization fail");
+        delay(2000);
+    }
+    else
+    {
+        MAX98357A_Initialized = true;
+        Serial.println("MAX98357A initialization successfully");
+    }
+
+    if (!SPI_Initialized)
+    {
+        SPI.setFrequency(16000000);
+        SPI.begin(LORA_SCLK, LORA_MISO, LORA_MOSI);
+        SPI_Initialized = true;
+    }
+
+    int state = Radio_Configure();
 
     display.fillScreen(BLACK);
     display.setTextSize(1);
 
     if (state == RADIOLIB_ERR_NONE)
     {
-        Serial.println("SX12xx initialization successful");
+        Serial.printf("%s initialization successful\n", RADIO_CHIP_NAME);
 
         Radio_Initialization_Flag = true;
-
-#ifdef T3_S3_SX1262
-        radio.setFrequency(LORA_FREQUENCY);
-        radio.setBandwidth(500.0);
-        radio.setCurrentLimit(140);
-        radio.setOutputPower(22);
-#elif defined T3_S3_SX1276
-        radio.setFrequency(LORA_FREQUENCY);
-        radio.setBandwidth(500.0);
-
-        radio.setCurrentLimit(240);
-        radio.setOutputPower(17);
-#elif defined T3_S3_SX1278
-        radio.setFrequency(LORA_FREQUENCY);
-        radio.setBandwidth(500.0);
-
-        radio.setCurrentLimit(240);
-        radio.setOutputPower(17);
-#elif defined T3_S3_SX1280
-        radio.setFrequency(LORA_FREQUENCY);
-        radio.setBandwidth(1625.0);
-
-        radio.setOutputPower(13);
-#elif defined T3_S3_SX1280PA
-        radio.setFrequency(LORA_FREQUENCY);
-        radio.setBandwidth(1625.0);
-
-        radio.setOutputPower(3);
-#elif defined T3_S3_LR1121
-        radio.setFrequency(LORA_FREQUENCY);
-        radio.setBandwidth(500.0);
-        radio.setOutputPower(LORA_OUTPUT_POWER);
-#endif
-
-        radio.setSpreadingFactor(9);
-        radio.setCodingRate(7);
-        radio.setSyncWord(RADIOLIB_SX126X_SYNC_WORD_PRIVATE);
-        radio.setCRC(false);
 
         display.setFont(NULL);
         display.setCursor(30, 5);
@@ -1197,9 +1376,21 @@ void Original_Test_5()
         display.setCursor(0, 26);
         display.printf("F:%.1fMHz", LORA_FREQUENCY);
         display.setCursor(0, 33);
-        display.print("B:500.0kHz");
+        display.printf("B:%.1fkHz", LORA_BANDWIDTH);
         display.setCursor(0, 40);
-        display.printf("O:%ddBm",LORA_OUTPUT_POWER);
+        display.printf("O:%ddBm", LORA_OUTPUT_POWER);
+#elif defined T3_S3_LR1121PA
+        display.print("LR1121PA Info");
+
+        display.setFont(&Org_01);
+        display.setCursor(0, 20);
+        display.print("MODE:LORA");
+        display.setCursor(0, 26);
+        display.printf("F:%.1fMHz", LORA_FREQUENCY);
+        display.setCursor(0, 33);
+        display.printf("B:%.1fkHz", LORA_BANDWIDTH);
+        display.setCursor(0, 40);
+        display.printf("O:%ddBm", LORA_OUTPUT_POWER);
 #endif
 
         display.setCursor(0, 53);
@@ -1211,16 +1402,21 @@ void Original_Test_5()
         vTaskResume(Codec2_Task_Handle);
         vTaskResume(MAX_Play_Task_Handle);
 
-        radio.startReceive(); // 开始接收
+        Radio_Operation_Flag = false;
+        int rx_state = radio.startReceive(); // 开始接收
+        if (rx_state != RADIOLIB_ERR_NONE)
+        {
+            Serial.printf("%s startReceive failed, code: %d\n", RADIO_CHIP_NAME, rx_state);
+        }
     }
     else
     {
         Radio_Initialization_Flag = false;
-        Serial.printf("SX12xx initialization failed Error code: %d\n", state);
+        Serial.printf("%s initialization failed Error code: %d\n", RADIO_CHIP_NAME, state);
 
         display.setFont(NULL);
         display.setCursor(5, 5);
-        display.print("SX12xx initialization failed");
+        display.printf("%s initialization failed", RADIO_CHIP_NAME);
     }
 
     display.display();
@@ -1228,8 +1424,12 @@ void Original_Test_5()
 
 void Original_Test_6()
 {
-    SPI_2.setFrequency(16000000);
-    SPI_2.begin(SD_SCLK, SD_MISO, SD_MOSI);
+    if (!SPI_2_Initialized)
+    {
+        SPI_2.setFrequency(16000000);
+        SPI_2.begin(SD_SCLK, SD_MISO, SD_MOSI);
+        SPI_2_Initialized = true;
+    }
 
     display.fillScreen(BLACK);
     display.setTextSize(1);
@@ -1673,6 +1873,8 @@ void Original_Test_Loop()
             if ((temp == true) || (Skip_Current_Test == true))
             {
                 Skip_Current_Test = false;
+                audio.stopSong();
+                i2s_driver_uninstall(I2S_NUM_1);
                 digitalWrite(MAX98357A_SD_MODE, LOW);
                 break;
             }
@@ -1695,6 +1897,8 @@ void Original_Test_Loop()
     GFX_Print_TEST("SX1280PA walkie talkie test");
 #elif defined T3_S3_LR1121
     GFX_Print_TEST("LR1121 walkie talkie test");
+#elif defined T3_S3_LR1121PA
+    GFX_Print_TEST("LR1121PA walkie talkie test");
 #endif
 
     if (Skip_Current_Test == false)
@@ -1723,6 +1927,7 @@ void Original_Test_Loop()
                 if (millis() > CycleTime_2) // 看门狗
                 {
                     Lora_Info_Refresh_Flag = true;
+                    CycleTime_2 = millis() + 10000;
 
                     Lora_Receive_RSSI_Value = 0;
                     Lora_Receive_SNR_Value = 0;
@@ -1754,83 +1959,27 @@ void Original_Test_Loop()
                         Lora_Transmission_Mode = !Lora_Transmission_Mode;
                         Lora_Info_Refresh_Flag = true;
 
+                        radio.standby();
+                        Radio_Operation_Flag = false;
+
                         if (Lora_Transmission_Mode == 0)
                         {
-
-                            radio.begin();
-
-#if defined(LORA_RX) && defined(LORA_TX)
-                            // The SX1280 version needs to set RX, TX antenna switching pins
-                            radio.setRfSwitchPins(LORA_RX, LORA_TX);
-#endif
-
-#if defined(T3_S3_LR1121)
-                            // LR1121
-                            // set RF switch configuration for Wio WM1110
-                            // Wio WM1110 uses DIO5 and DIO6 for RF switching
-                            static const uint32_t rfswitch_dio_pins[] = {
-                                RADIOLIB_LR11X0_DIO5, RADIOLIB_LR11X0_DIO6,
-                                RADIOLIB_NC, RADIOLIB_NC, RADIOLIB_NC};
-
-                            static const Module::RfSwitchMode_t rfswitch_table[] = {
-                                // mode                  DIO5  DIO6
-                                {LR11x0::MODE_STBY, {LOW, LOW}},
-                                {LR11x0::MODE_RX, {HIGH, LOW}},
-                                {LR11x0::MODE_TX, {LOW, HIGH}},
-                                {LR11x0::MODE_TX_HP, {LOW, HIGH}},
-                                {LR11x0::MODE_TX_HF, {LOW, LOW}},
-                                {LR11x0::MODE_GNSS, {LOW, LOW}},
-                                {LR11x0::MODE_WIFI, {LOW, LOW}},
-                                END_OF_MODE_TABLE,
-                            };
-                            radio.setRfSwitchTable(rfswitch_dio_pins, rfswitch_table);
-
-                            // LR1121 TCXO Voltage 2.85~3.15V
-                            radio.setTCXO(3.0);
-
-#endif
-
-#ifdef T3_S3_SX1262
-                            radio.setFrequency(LORA_FREQUENCY);
-                            radio.setBandwidth(500.0);
-                            radio.setCurrentLimit(140);
-                            radio.setOutputPower(22);
-#elif defined T3_S3_SX1276
-                            radio.setFrequency(LORA_FREQUENCY);
-                            radio.setBandwidth(500.0);
-                            radio.setCurrentLimit(240);
-                            radio.setOutputPower(17);
-#elif defined T3_S3_SX1278
-                            radio.setFrequency(LORA_FREQUENCY);
-                            radio.setBandwidth(500.0);
-                            radio.setCurrentLimit(240);
-                            radio.setOutputPower(17);
-#elif defined T3_S3_SX1280
-                            radio.setFrequency(LORA_FREQUENCY);
-                            radio.setBandwidth(1625.0);
-                            radio.setOutputPower(13);
-#elif defined T3_S3_SX1280PA
-                            radio.setFrequency(LORA_FREQUENCY);
-                            radio.setBandwidth(1625.0);
-
-                            radio.setOutputPower(3);
-#elif defined T3_S3_LR1121
-                            radio.setFrequency(LORA_FREQUENCY);
-                            radio.setBandwidth(500.0);
-                            radio.setOutputPower(LORA_OUTPUT_POWER);
-#endif
-
-                            radio.setSpreadingFactor(9);
-                            radio.setCodingRate(7);
-                            radio.setSyncWord(RADIOLIB_SX126X_SYNC_WORD_PRIVATE);
-                            radio.setCRC(false);
-
-                            radio.startReceive();
+                            int rx_state = radio.startReceive();
+                            Serial.printf("[WalkieTalkie] Switched to RX mode (startReceive=%d)\n", rx_state);
                         }
-                        IIS_Read_Data_Stream.clear();
-                        IIS_Write_Data_Stream.clear();
-                        Lora_Send_Data_Stream.clear();
-                        Lora_Receive_Data_Stream.clear();
+                        else
+                        {
+                            Serial.println("[WalkieTalkie] Switched to TX mode");
+                        }
+
+                        if (xSemaphoreTake(Stream_Mutex, portMAX_DELAY) == pdTRUE)
+                        {
+                            IIS_Read_Data_Stream.clear();
+                            IIS_Write_Data_Stream.clear();
+                            Lora_Send_Data_Stream.clear();
+                            Lora_Receive_Data_Stream.clear();
+                            xSemaphoreGive(Stream_Mutex);
+                        }
                     }
 
                     // delay(300);
@@ -1850,6 +1999,8 @@ void Original_Test_Loop()
                     GFX_Print_TEST("SX1280PA walkie talkie test");
 #elif defined T3_S3_LR1121
                     GFX_Print_TEST("LR1121 walkie talkie test");
+#elif defined T3_S3_LR1121PA
+                    GFX_Print_TEST("LR1121PA walkie talkie test");
 #endif
                     Original_Test_5();
 
@@ -1947,76 +2098,52 @@ void Codec2_Task(void *parameter)
             {
                 if (IIS->IIS_Read_Data(msm_sample_buf, msm_sample_buf_size) == true)
                 {
-                    // for (int i = 0; i < 60; i++)
-                    // {
-                    //     Serial.printf("debug1: %d\n", c2_samples_[i]);
-                    // }
-                    // Serial.println();
-
-                    // uint32_t startTimeEncode = millis();
                     codec2_encode(codec2_state, codec2_compress_buf, msm_sample_buf);
-                    // Serial.println("Done encoding, took ms: " + String(millis() - startTimeEncode));
 
-                    // delay(1);
-
-                    // 写入Lora流中
-                    const auto current_buf_size = Lora_Send_Data_Stream.size();
-
-                    // 调整容量
-                    Lora_Send_Data_Stream.resize(current_buf_size + codec2_compress_size);
-
-                    // 存储数据
-                    memcpy(Lora_Send_Data_Stream.data() + current_buf_size, codec2_compress_buf,
-                           codec2_compress_size);
+                    if (xSemaphoreTake(Stream_Mutex, portMAX_DELAY) == pdTRUE)
+                    {
+                        if (Lora_Send_Data_Stream.size() + codec2_compress_size <= MAX_LORA_STREAM_BYTES)
+                        {
+                            const auto current_buf_size = Lora_Send_Data_Stream.size();
+                            Lora_Send_Data_Stream.resize(current_buf_size + codec2_compress_size);
+                            memcpy(Lora_Send_Data_Stream.data() + current_buf_size, codec2_compress_buf,
+                                   codec2_compress_size);
+                        }
+                        xSemaphoreGive(Stream_Mutex);
+                    }
                 }
             }
-            // Serial.printf("size1: %d\n", IIS_Read_Data_Stream.size());
         }
 
-        if (Lora_Receive_Data_Stream.size() >= codec2_compress_size) // 流读取判断
+        bool has_rx_frame = false;
+        unsigned char lora_data_buf[8];
+        if (xSemaphoreTake(Stream_Mutex, portMAX_DELAY) == pdTRUE)
         {
-            unsigned char lora_data_buf[codec2_compress_size];
-            std::vector<short> output_buf;
+            if (Lora_Receive_Data_Stream.size() >= codec2_compress_size)
+            {
+                memcpy(lora_data_buf, Lora_Receive_Data_Stream.data(), codec2_compress_size);
+                Lora_Receive_Data_Stream.erase(Lora_Receive_Data_Stream.begin(),
+                                               Lora_Receive_Data_Stream.begin() + codec2_compress_size);
+                has_rx_frame = true;
+            }
+            xSemaphoreGive(Stream_Mutex);
+        }
 
-            // 存储数据
-            memcpy(lora_data_buf, Lora_Receive_Data_Stream.data(), codec2_compress_size);
-
-            // 删除已经存储的数据
-            Lora_Receive_Data_Stream.erase(Lora_Receive_Data_Stream.begin(),
-                                           Lora_Receive_Data_Stream.begin() + codec2_compress_size);
-
+        if (has_rx_frame)
+        {
             codec2_decode(codec2_state, codec2_buf, lora_data_buf);
-            // Serial.println("Done decoding, took ms: " + String(millis() - startTimeDecode));
 
-            // IIS_Dual_Conversion(codec2_buf, &output_buf, codec2_sample_size, 5.0);
-
-            // if (MAX98357A->IIS_Write_Data(output_buf.data(), max_sample_buf_size) == true)
-            // {
-            //     // Serial.printf("MAX98357A played successfully\n");
-
-            //     // for (int i = 0; i < 25; i++)
-            //     // {
-            //     //     Serial.printf("debug: %d\n", (int16_t)(temp[i + 2] | temp[i + 3] << 8));
-            //     // }
-            // }
-
-            const auto current_buf_size = IIS_Write_Data_Stream.size();
-
-            // Serial.printf("size0: %d\n", output_buf_size);
-
-            // // 调整容量
-            // IIS_Write_Data_Stream.resize(current_buf_size + output_buf.size());
-
-            // // 存储数据
-            // memcpy(IIS_Write_Data_Stream.data() + current_buf_size, output_buf.data(),
-            //        sizeof(short) * output_buf.size());
-
-            // 调整容量
-            IIS_Write_Data_Stream.resize(current_buf_size + codec2_sample_size);
-
-            // 存储数据
-            memcpy(IIS_Write_Data_Stream.data() + current_buf_size, codec2_buf,
-                   sizeof(short) * codec2_sample_size);
+            if (xSemaphoreTake(Stream_Mutex, portMAX_DELAY) == pdTRUE)
+            {
+                if (IIS_Write_Data_Stream.size() + codec2_sample_size <= MAX_IIS_WRITE_SAMPLES)
+                {
+                    const auto current_buf_size = IIS_Write_Data_Stream.size();
+                    IIS_Write_Data_Stream.resize(current_buf_size + codec2_sample_size);
+                    memcpy(IIS_Write_Data_Stream.data() + current_buf_size, codec2_buf,
+                           sizeof(short) * codec2_sample_size);
+                }
+                xSemaphoreGive(Stream_Mutex);
+            }
         }
     }
 }
@@ -2029,30 +2156,24 @@ void MAX_Play_Task(void *parameter)
     {
         delay(1);
 
-        if (IIS_Write_Data_Stream.size() >= max_play_size) // 流读取判断
+        bool has_audio = false;
+        short iis_data_buf[max_play_size];
+
+        if (xSemaphoreTake(Stream_Mutex, portMAX_DELAY) == pdTRUE)
         {
-            short iis_data_buf[max_play_size];
-
-            // 存储数据
-            memcpy(iis_data_buf, IIS_Write_Data_Stream.data(), sizeof(short) * max_play_size);
-
-            // 删除已经存储的数据
-            IIS_Write_Data_Stream.erase(IIS_Write_Data_Stream.begin(),
-                                        IIS_Write_Data_Stream.begin() + max_play_size);
-
-            if (MAX98357A->IIS_Write_Data(iis_data_buf, sizeof(short) * max_play_size) == true)
+            if (IIS_Write_Data_Stream.size() >= max_play_size)
             {
-                // Serial.printf("MAX98357A played successfully\n");
+                memcpy(iis_data_buf, IIS_Write_Data_Stream.data(), sizeof(short) * max_play_size);
+                IIS_Write_Data_Stream.erase(IIS_Write_Data_Stream.begin(),
+                                            IIS_Write_Data_Stream.begin() + max_play_size);
+                has_audio = true;
+            }
+            xSemaphoreGive(Stream_Mutex);
+        }
 
-                // for (int i = 0; i < 25; i++)
-                // {
-                //     Serial.printf("debug: %d\n", (int16_t)(IIS_Write_Buf[i + 2] | IIS_Write_Buf[i + 3] << 8));
-                // }
-                // delay(5);
-            }
-            else
-            {
-            }
+        if (has_audio)
+        {
+            MAX98357A->IIS_Write_Data(iis_data_buf, sizeof(short) * max_play_size);
         }
     }
 }
@@ -2063,6 +2184,8 @@ void setup()
     Serial.println("Ciallo");
     Serial.println("[T3-S3-MVSRBoard_" + (String)BOARD_VERSION "][" + (String)SOFTWARE_NAME +
                    "]_firmware_" + (String)SOFTWARE_LASTEDITTIME);
+
+    Stream_Mutex = xSemaphoreCreateMutex();
 
     xTaskCreate(&Codec2_Task, "Codec2_Task", 32000, NULL, 5, &Codec2_Task_Handle);
     xTaskCreate(&MAX_Play_Task, "MAX_Play_Task", 30000, NULL, 5, &MAX_Play_Task_Handle);
