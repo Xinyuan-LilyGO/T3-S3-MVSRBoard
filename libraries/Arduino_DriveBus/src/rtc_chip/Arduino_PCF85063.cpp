@@ -519,15 +519,12 @@ bool Arduino_PCF85063::IIC_Write_Device_Value(uint32_t device, int64_t value)
     case Arduino_IIC_RTC::Device_Value::RTC_SET_SECOND_DATA: // 0-59
         if (value >= 0 && value <= 59)
         {
-            if (_bus->IIC_ReadC8D8(_device_address, PCF85063_RD_WR_SECONDS, &temp_buf) == true)
-            {
-                temp_buf &= 0B10000000; // 清空
-                temp_buf = temp_buf | (((value / 10) << 4) | (value % 10));
+            // Clear bit 7 (OS: Oscillator Stop flag) when writing seconds
+            temp_buf = (uint8_t)(((value / 10) << 4) | (value % 10));
 
-                if (_bus->IIC_WriteC8D8(_device_address, PCF85063_RD_WR_SECONDS, temp_buf) == true)
-                {
-                    return true;
-                }
+            if (_bus->IIC_WriteC8D8(_device_address, PCF85063_RD_WR_SECONDS, temp_buf) == true)
+            {
+                return true;
             }
         }
         break;

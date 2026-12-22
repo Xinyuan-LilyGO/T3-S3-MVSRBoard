@@ -59,7 +59,7 @@ constexpr float LORA_BANDWIDTH = (LORA_FREQUENCY >= 2400.0f) ? 812.5f : 500.0f;
 constexpr int8_t LORA_OUTPUT_POWER = (LORA_FREQUENCY >= 2400.0f) ? 0 : 22;
 #endif
 
-#define SOFTWARE_LASTEDITTIME "202612181615"
+#define SOFTWARE_LASTEDITTIME "202612221030"
 
 #if defined T3_S3_MVSRBoard_V1_0
 #define BOARD_VERSION "V1.0"
@@ -948,10 +948,32 @@ void RTC_Test_Loop(void)
                        (int32_t)PCF85063->IIC_Read_Device_Value(PCF85063->Arduino_IIC_RTC::Value_Information::RTC_MONTHS_DATA),
                        (int32_t)PCF85063->IIC_Read_Device_Value(PCF85063->Arduino_IIC_RTC::Value_Information::RTC_DAYS_DATA));
 
+        int32_t rtc_sec = (int32_t)PCF85063->IIC_Read_Device_Value(PCF85063->Arduino_IIC_RTC::Value_Information::RTC_SECONDS_DATA);
+        static int32_t last_rtc_sec = -1;
+        static uint8_t rtc_stall_count = 0;
+
+        if (rtc_sec == last_rtc_sec && rtc_sec >= 0 && rtc_sec <= 59)
+        {
+            rtc_stall_count++;
+            if (rtc_stall_count >= 2)
+            {
+                Serial.println("[RTC] Seconds stalled, auto-clearing OS flag and restarting RTC");
+                PCF85063->IIC_Write_Device_Value(PCF85063->Arduino_IIC_RTC::Device_Value::RTC_SET_SECOND_DATA, rtc_sec);
+                PCF85063->IIC_Write_Device_State(PCF85063->Arduino_IIC_RTC::Device::RTC_CLOCK_RTC,
+                                                 PCF85063->Arduino_IIC_RTC::Device_State::RTC_DEVICE_ON);
+                rtc_stall_count = 0;
+            }
+        }
+        else
+        {
+            last_rtc_sec = rtc_sec;
+            rtc_stall_count = 0;
+        }
+
         display.printf("  Time:%d:%d:%d\n",
                        (int32_t)PCF85063->IIC_Read_Device_Value(PCF85063->Arduino_IIC_RTC::Value_Information::RTC_HOURS_DATA),
                        (int32_t)PCF85063->IIC_Read_Device_Value(PCF85063->Arduino_IIC_RTC::Value_Information::RTC_MINUTES_DATA),
-                       (int32_t)PCF85063->IIC_Read_Device_Value(PCF85063->Arduino_IIC_RTC::Value_Information::RTC_SECONDS_DATA));
+                       rtc_sec);
     }
 
     display.display();
@@ -1450,6 +1472,16 @@ void Original_Test_7()
     {
         Serial.println("PCF85063 initialization successfully");
 
+        PCF85063->IIC_Device_Reset();
+
+        // Rewrite seconds on startup to clear any latched OS (Oscillator Stop) flag
+        int32_t init_sec = (int32_t)PCF85063->IIC_Read_Device_Value(PCF85063->Arduino_IIC_RTC::Value_Information::RTC_SECONDS_DATA);
+        if (init_sec < 0 || init_sec > 59)
+        {
+            init_sec = 0;
+        }
+        PCF85063->IIC_Write_Device_Value(PCF85063->Arduino_IIC_RTC::Device_Value::RTC_SET_SECOND_DATA, init_sec);
+
         // 设置时间格式为24小时制
         PCF85063->IIC_Write_Device_State(PCF85063->Arduino_IIC_RTC::Device::RTC_CLOCK_TIME_FORMAT,
                                          PCF85063->Arduino_IIC_RTC::Device_Mode::RTC_CLOCK_TIME_FORMAT_24);
@@ -1676,7 +1708,14 @@ void Original_Test_Loop()
                 case Button_Triggered_OP.gesture::SINGLE_CLICK:
                     Serial.println("Key triggered: SINGLE_CLICK");
 
-                    // 重置时间
+                    // 重置时间并软复位清除 OS 停振标志
+                    PCF85063->IIC_Device_Reset();
+                    // 设置时间格式为24小时制
+                    PCF85063->IIC_Write_Device_State(PCF85063->Arduino_IIC_RTC::Device::RTC_CLOCK_TIME_FORMAT,
+                                                     PCF85063->Arduino_IIC_RTC::Device_Mode::RTC_CLOCK_TIME_FORMAT_24);
+                    // 关闭时钟输出
+                    PCF85063->IIC_Write_Device_State(PCF85063->Arduino_IIC_RTC::Device::RTC_CLOCK_OUTPUT_VALUE,
+                                                     PCF85063->Arduino_IIC_RTC::Device_Mode::RTC_CLOCK_OUTPUT_OFF);
                     //  关闭RTC
                     PCF85063->IIC_Write_Device_State(PCF85063->Arduino_IIC_RTC::Device::RTC_CLOCK_RTC,
                                                      PCF85063->Arduino_IIC_RTC::Device_State::RTC_DEVICE_OFF);
